@@ -1,0 +1,18 @@
+# Build artifacts — the upload is source-only (≤ 16 MB)
+node_modules/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local env & secrets — never commit real values
+.env
+.env.local
+*.local
+
+# Substrait link state (excluded from the upload by the plugin; keep it out of git too)
+.substrait/

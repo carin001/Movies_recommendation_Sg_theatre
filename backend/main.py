@@ -1,0 +1,581 @@
+"""Cine — what to watch in Singapore cinemas this week.
+
+Contract: listens on 8000, serves GET /health, API under /api.
+Database: OceanBase (MySQL wire) via asyncmy; DATABASE_URL injected by the platform.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
+
+import catalog
+import db
+import recommend as rec
+import scheduler
+
+log = logging.getLogger("cine")
+logging.basicConfig(level=logging.INFO)
+
+POSTER_BASE = "https://image.tmdb.org/t/p/w500"
+BACKDROP_BASE = "https://image.tmdb.org/t/p/w1280"
+
+
+# --------------------------------------------------------------------------- models
+
+
+class ReviewOut(BaseModel):
+    author: str
+    rating: float | None
+    excerpt: str
+    url: str | None
+
+
+class MovieOut(BaseModel):
+    id: int
+    title: str
+    overview: str | None
+    poster_url: str | None
+    backdrop_url: str | None
+    release_date: str | None
+    runtime: int | None
+    vote_average: float | None
+    popularity: float | None
+    genres: list[str]
+    directors: list[str]
+    cast: list[str]
+    source: str
+    your_rating: int | None = None
+    # Enrichment
+    tagline: str | None = None
+    keywords: list[str] = []
+    certification: str | None = None
+    trailer_url: str | None = None
+    full_cast: list[str] = []
+    reviews: list[ReviewOut] = []
+    rt_critic_score: int | None = None
+    rt_audience_score: int | None = None
+
+
+class CatalogueOut(BaseModel):
+    movies: list[MovieOut]
+    source: str
+    region: str
+    synced_at: str | None
+
+
+class RecommendationOut(BaseModel):
+    movie: MovieOut
+    score: float
+    reasons: list[str]
+
+
+class RecommendationsOut(BaseModel):
+    recommendations: list[RecommendationOut]
+    based_on_ratings: int
+    note: str | None = None
+
+
+class RatingIn(BaseModel):
+    movie_id: int
+    score: int  # 0-10
+
+
+class RatingResult(BaseModel):
+    ok: bool
+    movie_id: int
+    score: int
+
+
+class SyncResult(BaseModel):
+    ok: bool
+    count: int
+    source: str
+    note: str | None = None
+
+
+class Health(BaseModel):
+    status: str
+
+
+class Me(BaseModel):
+    email: str | None
+    user: str | None
+
+
+# --------------------------------------------------------------------------- lifecycle
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await db.connect()
+    if db.available():
+        try:
+            # Goes through the scheduler so a near-simultaneous rollout of several
+            # replicas doesn't have each of them pull the whole slate at once.
+            await scheduler.refresh_once()
+        except Exception:  # a bad key or TMDB outage must not stop the app booting
+            log.warning("initial catalogue refresh failed", exc_info=True)
+
+    task = asyncio.create_task(scheduler.loop())
+    yield
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+    await db.disconnect()
+
+
+app = FastAPI(title="Cine — Singapore cinema picks", lifespan=lifespan)
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+USER_COOKIE = "cine_uid"
+
+
+def user_key(request: Request, response: Response | None = None) -> str:
+    """Identity under Google SSO, or a stable per-browser anonymous id.
+
+    The platform's auth proxy injects X-Forwarded-Email on gated requests while SSO is
+    enabled. When it is absent (SSO off, public paths, local dev) we need a *stable*
+    identifier, so the browser gets a random cookie.
+
+    Do NOT key on request.client.host here: that is the ingress pod's address, and the
+    app is served by several of them, so the same visitor became several different
+    users depending on which pod handled the request. The symptom was ratings vanishing
+    and `based_on_ratings` flickering between requests.
+    """
+    email = request.headers.get("x-forwarded-email")
+    if email:
+        return email.lower()
+
+    existing = request.cookies.get(USER_COOKIE)
+    if existing:
+        return f"anon:{existing}"
+
+    fresh = secrets.token_urlsafe(18)
+    if response is not None:
+        # A year, Lax: it is only a taste profile, not a credential, and Lax keeps it
+        # working across ordinary top-level navigations without inviting CSRF.
+        response.set_cookie(
+            USER_COOKIE, fresh, max_age=365 * 24 * 3600,
+            httponly=True, samesite="lax", path="/",
+        )
+    return f"anon:{fresh}"
+
+
+def poster_url(path: str | None) -> str | None:
+    return f"{POSTER_BASE}{path}" if path else None
+
+
+def backdrop_url(path: str | None) -> str | None:
+    return f"{BACKDROP_BASE}{path}" if path else None
+
+
+def to_out(movie: catalog.Movie, your_rating: int | None = None) -> MovieOut:
+    return MovieOut(
+        id=movie.id,
+        title=movie.title,
+        overview=movie.overview,
+        poster_url=poster_url(movie.poster_path),
+        backdrop_url=backdrop_url(movie.backdrop_path),
+        release_date=movie.release_date,
+        runtime=movie.runtime,
+        vote_average=float(movie.vote_average) if movie.vote_average is not None else None,
+        popularity=float(movie.popularity) if movie.popularity is not None else None,
+        genres=movie.genres,
+        directors=movie.directors,
+        cast=movie.cast,
+        source=movie.source,
+        your_rating=your_rating,
+        tagline=movie.tagline,
+        keywords=movie.keywords,
+        certification=movie.certification,
+        trailer_url=(
+            f"https://www.youtube.com/watch?v={movie.trailer_key}"
+            if movie.trailer_key else None
+        ),
+        full_cast=movie.full_cast,
+        reviews=[ReviewOut(**review.__dict__) for review in movie.reviews],
+        rt_critic_score=movie.rt_critic_score,
+        rt_audience_score=movie.rt_audience_score,
+    )
+
+
+MOVIE_COLUMNS = (
+    "id, title, overview, poster_path, backdrop_path, release_date, runtime, "
+    "vote_average, popularity, source, tagline, certification, trailer_key, "
+    "imdb_id, rt_critic_score, rt_audience_score"
+)
+
+
+def _row_to_movie(row) -> catalog.Movie:
+    return catalog.Movie(
+        id=row[0], title=row[1], overview=row[2], poster_path=row[3],
+        backdrop_path=row[4], release_date=_as_date(row[5]), runtime=row[6],
+        vote_average=float(row[7]) if row[7] is not None else None,
+        popularity=float(row[8]) if row[8] is not None else None,
+        genres=[], directors=[], cast=[], source=row[9],
+        tagline=row[10],
+        certification=row[11],
+        trailer_key=row[12],
+        imdb_id=row[13],
+        rt_critic_score=int(row[14]) if row[14] is not None else None,
+        rt_audience_score=int(row[15]) if row[15] is not None else None,
+    )
+
+
+async def _attach_people(movies: dict[int, catalog.Movie], where: str, args: tuple) -> None:
+    """Fill in genres, directors and cast for films already in `movies`."""
+    for movie_id, genre in await db.fetch_all(
+        f"SELECT movie_id, genre FROM movie_genres WHERE {where}", args
+    ):
+        if movie_id in movies:
+            movies[movie_id].genres.append(genre)
+
+    for movie_id, role, person in await db.fetch_all(
+        f"SELECT movie_id, role, person_name FROM movie_people WHERE {where} ORDER BY position",
+        args,
+    ):
+        if movie_id in movies:
+            if role == "director":
+                movies[movie_id].directors.append(person)
+            elif role == "cast":
+                movies[movie_id].cast.append(person)
+
+    for movie_id, keyword in await db.fetch_all(
+        f"SELECT movie_id, keyword FROM movie_keywords WHERE {where}", args
+    ):
+        if movie_id in movies:
+            movies[movie_id].keywords.append(keyword)
+
+    for movie_id, person in await db.fetch_all(
+        f"SELECT movie_id, person_name FROM movie_full_cast WHERE {where} ORDER BY position",
+        args,
+    ):
+        if movie_id in movies:
+            movies[movie_id].full_cast.append(person)
+
+    for movie_id, author, rating, excerpt, url in await db.fetch_all(
+        f"SELECT movie_id, author, rating, excerpt, url FROM movie_reviews "
+        f"WHERE {where} ORDER BY position",
+        args,
+    ):
+        if movie_id in movies:
+            movies[movie_id].reviews.append(
+                catalog.Review(
+                    author=author,
+                    rating=float(rating) if rating is not None else None,
+                    excerpt=excerpt,
+                    url=url,
+                )
+            )
+
+
+async def load_catalogue() -> dict[int, catalog.Movie]:
+    """Read the current slate. Falls back to the demo catalogue without a database."""
+    if not db.available():
+        return {m.id: m for m in catalog.demo_catalogue()}
+
+    rows = await db.fetch_all(
+        f"SELECT {MOVIE_COLUMNS} FROM movies WHERE now_showing = 1 ORDER BY popularity DESC"
+    )
+    if not rows:
+        return {}
+
+    movies = {row[0]: _row_to_movie(row) for row in rows}
+    await _attach_people(movies, "1 = 1", ())
+    return movies
+
+
+async def load_rated_history(ratings: dict[int, int]) -> dict[int, catalog.Movie]:
+    """Every film the user rated, including those that have left cinemas.
+
+    Films that dropped out of the slate are not recommended and not browsable, but
+    their genres/people still shape the taste profile — otherwise a user's history
+    silently resets as the slate turns over, exactly when recommendations should be
+    getting better.
+    """
+    if not db.available() or not ratings:
+        return {}
+
+    ids = tuple(ratings.keys())
+    placeholders = ", ".join(["%s"] * len(ids))
+    rows = await db.fetch_all(
+        f"SELECT {MOVIE_COLUMNS} FROM movies WHERE id IN ({placeholders})", ids
+    )
+    movies = {row[0]: _row_to_movie(row) for row in rows}
+    await _attach_people(movies, f"movie_id IN ({placeholders})", ids)
+    return movies
+
+
+def _as_date(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()[:10]
+    return str(value)[:10]
+
+
+async def user_ratings(key: str) -> dict[int, int]:
+    if not db.available():
+        return {}
+    rows = await db.fetch_all("SELECT movie_id, score FROM ratings WHERE user_key = %s", (key,))
+    return {row[0]: int(row[1]) for row in rows}
+
+
+async def synced_at() -> str | None:
+    if not db.available():
+        return None
+    row = await db.fetch_one(
+        "SELECT meta_value FROM app_metadata WHERE meta_key = %s", ("catalogue_synced_at",)
+    )
+    return row[0] if row else None
+
+
+async def refresh_catalogue() -> int:
+    """Pull the live slate into the cache tables.
+
+    Films that have left cinemas are flagged `now_showing = 0` rather than deleted, so
+    the ratings pointing at them keep shaping the user's taste profile.
+    """
+    movies = await catalog.fetch_now_playing()
+    if not movies:
+        return 0
+    if not db.available():
+        return len(movies)
+
+    for movie in movies:
+        await db.execute(
+            "INSERT INTO movies (id, title, overview, poster_path, backdrop_path, release_date, "
+            "runtime, vote_average, popularity, source, tagline, certification, trailer_key, "
+            "imdb_id, rt_critic_score, rt_audience_score, now_showing, cached_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, NOW()) "
+            "ON DUPLICATE KEY UPDATE title = %s, overview = %s, "
+            "poster_path = %s, backdrop_path = %s, "
+            "release_date = %s, runtime = %s, "
+            "vote_average = %s, popularity = %s, "
+            "source = %s, tagline = %s, certification = %s, trailer_key = %s, "
+            "imdb_id = %s, rt_critic_score = %s, rt_audience_score = %s, "
+            "now_showing = 1, cached_at = NOW()",
+            (
+                movie.id, movie.title, movie.overview, movie.poster_path,
+                movie.backdrop_path, movie.release_date, movie.runtime,
+                movie.vote_average, movie.popularity, movie.source,
+                movie.tagline, movie.certification, movie.trailer_key,
+                movie.imdb_id, movie.rt_critic_score, movie.rt_audience_score,
+                movie.title, movie.overview, movie.poster_path,
+                movie.backdrop_path, movie.release_date, movie.runtime,
+                movie.vote_average, movie.popularity, movie.source,
+                movie.tagline, movie.certification, movie.trailer_key,
+                movie.imdb_id, movie.rt_critic_score, movie.rt_audience_score,
+            ),
+        )
+        for table in ("movie_genres", "movie_people", "movie_keywords",
+                      "movie_full_cast", "movie_reviews"):
+            await db.execute(f"DELETE FROM {table} WHERE movie_id = %s", (movie.id,))
+
+        for genre in movie.genres:
+            await db.execute(
+                "INSERT IGNORE INTO movie_genres (movie_id, genre) VALUES (%s, %s)",
+                (movie.id, genre),
+            )
+        for position, director in enumerate(movie.directors):
+            await db.execute(
+                "INSERT IGNORE INTO movie_people (movie_id, role, position, person_name) "
+                "VALUES (%s, %s, %s, %s)",
+                (movie.id, "director", position, director),
+            )
+        for position, actor in enumerate(movie.cast):
+            await db.execute(
+                "INSERT IGNORE INTO movie_people (movie_id, role, position, person_name) "
+                "VALUES (%s, %s, %s, %s)",
+                (movie.id, "cast", position, actor),
+            )
+        for keyword in movie.keywords:
+            # 190 chars because the index is utf8mb4 — 190*4 bytes stays under the
+            # 767-byte key limit on older MySQL-compatible engines.
+            await db.execute(
+                "INSERT IGNORE INTO movie_keywords (movie_id, keyword) VALUES (%s, %s)",
+                (movie.id, keyword[:190]),
+            )
+        for position, person in enumerate(movie.full_cast):
+            await db.execute(
+                "INSERT IGNORE INTO movie_full_cast (movie_id, position, person_name) "
+                "VALUES (%s, %s, %s)",
+                (movie.id, position, person),
+            )
+        for position, review in enumerate(movie.reviews):
+            await db.execute(
+                "INSERT IGNORE INTO movie_reviews "
+                "(movie_id, position, author, rating, excerpt, url) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (movie.id, position, review.author[:255], review.rating,
+                 review.excerpt[:512], review.url),
+            )
+
+    # Anything not in this pull has left the cinemas.
+    keep = tuple(movie.id for movie in movies)
+    placeholders = ", ".join(["%s"] * len(keep))
+    await db.execute(
+        f"UPDATE movies SET now_showing = 0 WHERE id NOT IN ({placeholders})", keep
+    )
+
+    await db.execute(
+        "INSERT INTO app_metadata (meta_key, meta_value) VALUES (%s, %s) "
+        "ON DUPLICATE KEY UPDATE meta_value = %s, updated_at = NOW()",
+        ("catalogue_synced_at", datetime.utcnow().isoformat(timespec="seconds"),
+         datetime.utcnow().isoformat(timespec="seconds")),
+    )
+    return len(movies)
+
+
+# --------------------------------------------------------------------------- routes
+
+
+@app.get("/health", response_model=Health)
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/me", response_model=Me)
+def me(request: Request):
+    return {
+        "email": request.headers.get("x-forwarded-email"),
+        "user": request.headers.get("x-forwarded-user"),
+    }
+
+
+@app.get("/api/movies", response_model=CatalogueOut)
+async def list_movies(request: Request, response: Response):
+    movies = await load_catalogue()
+    ratings = await user_ratings(user_key(request, response))
+    ordered = sorted(movies.values(), key=lambda m: m.popularity or 0, reverse=True)
+    sources = {m.source for m in ordered}
+    return CatalogueOut(
+        movies=[to_out(m, ratings.get(m.id)) for m in ordered],
+        source=sources.pop() if len(sources) == 1 else "mixed",
+        region=catalog.REGION,
+        synced_at=await synced_at(),
+    )
+
+
+@app.get("/api/movies/{movie_id}", response_model=MovieOut)
+async def get_movie(movie_id: int, request: Request, response: Response):
+    movies = await load_catalogue()
+    movie = movies.get(movie_id)
+    if movie is None:
+        raise HTTPException(status_code=404, detail="movie not in the current slate")
+    ratings = await user_ratings(user_key(request, response))
+    return to_out(movie, ratings.get(movie_id))
+
+
+@app.get("/api/recommendations", response_model=RecommendationsOut)
+async def recommendations(request: Request, response: Response, limit: int = 20):
+    movies = await load_catalogue()
+    if not movies:
+        return RecommendationsOut(
+            recommendations=[], based_on_ratings=0,
+            note="The catalogue is empty — try POST /api/sync or configure TMDB_API_KEY.",
+        )
+    ratings = await user_ratings(user_key(request, response))
+    # Ratings on films that have left cinemas still count towards the taste profile.
+    history = await load_rated_history(ratings)
+    for movie_id, movie in history.items():
+        movies.setdefault(movie_id, movie)
+    ranked = rec.recommend(list(movies.values()), ratings, limit=max(1, min(limit, 50)))
+    return RecommendationsOut(
+        recommendations=[
+            RecommendationOut(movie=to_out(s.movie, ratings.get(s.movie.id)),
+                              score=s.score, reasons=s.reasons)
+            for s in ranked
+        ],
+        based_on_ratings=len(ratings),
+        note=None if ratings else "No ratings yet — showing what's popular right now.",
+    )
+
+
+@app.post("/api/ratings", response_model=RatingResult)
+async def rate(payload: RatingIn, request: Request, response: Response):
+    if not 0 <= payload.score <= 10:
+        raise HTTPException(status_code=422, detail="score must be between 0 and 10")
+    if not db.available():
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not set — ratings need the database")
+    await db.execute(
+        "INSERT INTO ratings (user_key, movie_id, score) VALUES (%s, %s, %s) "
+        "ON DUPLICATE KEY UPDATE score = %s, updated_at = NOW()",
+        (user_key(request, response), payload.movie_id, payload.score, payload.score),
+    )
+    return RatingResult(ok=True, movie_id=payload.movie_id, score=payload.score)
+
+
+@app.delete("/api/ratings/{movie_id}", response_model=RatingResult)
+async def unrate(movie_id: int, request: Request, response: Response):
+    if not db.available():
+        raise HTTPException(status_code=503, detail="DATABASE_URL is not set — ratings need the database")
+    await db.execute(
+        "DELETE FROM ratings WHERE user_key = %s AND movie_id = %s",
+        (user_key(request, response), movie_id),
+    )
+    return RatingResult(ok=True, movie_id=movie_id, score=0)
+
+
+@app.post("/api/sync", response_model=SyncResult)
+async def sync():
+    """Manual refresh. Runs regardless of the daily schedule's due check."""
+    try:
+        result = await scheduler.refresh_once(force=True)
+    except catalog.TmdbError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if "failed" in str(result.get("reason", "")):
+        raise HTTPException(status_code=502, detail=str(result["reason"]))
+
+    movies = await load_catalogue()
+    sources = {m.source for m in movies.values()}
+    source = sources.pop() if len(sources) == 1 else "mixed"
+    note = None
+    if source == "demo":
+        note = "TMDB_API_KEY is not set — serving the built-in demo catalogue."
+    return SyncResult(ok=True, count=result.get("count", 0), source=source, note=note)
+
+
+class ScheduleOut(BaseModel):
+    enabled: bool
+    last_success: str | None
+    last_attempt: str | None
+    next_due: str | None
+    stale: bool
+
+
+@app.get("/api/schedule", response_model=ScheduleOut)
+async def schedule_state():
+    """When the catalogue last refreshed and when it is next due.
+
+    Useful for spotting a schedule that has stopped working — `stale` is true when the
+    slate is older than the refresh interval, which should only happen if refreshes are
+    failing.
+    """
+    if not db.available():
+        return ScheduleOut(enabled=False, last_success=None, last_attempt=None,
+                           next_due=None, stale=False)
+    last_success = await scheduler._read("refresh_last_success")
+    last_attempt = await scheduler._read("refresh_last_attempt")
+    now = datetime.utcnow()
+    next_due = None
+    if last_success:
+        next_due = (last_success + scheduler.FRESH_FOR).isoformat(timespec="seconds")
+    return ScheduleOut(
+        enabled=scheduler._enabled(),
+        last_success=last_success.isoformat(timespec="seconds") if last_success else None,
+        last_attempt=last_attempt.isoformat(timespec="seconds") if last_attempt else None,
+        next_due=next_due,
+        stale=bool(last_success is None or now >= last_success + scheduler.FRESH_FOR),
+    )

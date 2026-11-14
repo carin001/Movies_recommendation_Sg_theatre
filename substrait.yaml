@@ -1,0 +1,12 @@
+# REQUIRED — app description (shown in the portal and the API Library) and the
+# database the platform provisions. The engine cannot change after the first deploy.
+description: >
+  Recommends what to watch in Singapore cinemas this week. It pulls the current
+  now-showing slate for the SG region, lets you rate and like films, and ranks the
+  rest with a "why this?" reason based on the genres, directors and cast you already
+  enjoy. For filmgoers who can't decide what to book.
+
+database: oceanbase
+# Skill/plugin version this app was last deployed with — stamped by
+# /substrait:deploy; do not edit by hand.
+scaffold_version: 2026.09.22.075110

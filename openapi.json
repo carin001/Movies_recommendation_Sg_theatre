@@ -1,0 +1,953 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Cine API",
+    "version": "1.0.0",
+    "description": "What to watch in Singapore cinemas this week. Serves the current now-showing slate (TMDB, region SG), per-user ratings, and content-based recommendations with a human-readable explanation for each pick.",
+    "contact": {
+      "name": "Cine"
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "summary": "Readiness probe",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            }
+          }
+        },
+        "description": "Returns 200 when the process is up. Used by the platform's readiness probe.",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/me": {
+      "get": {
+        "summary": "Who am I",
+        "operationId": "me_api_me_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            }
+          }
+        },
+        "description": "The signed-in user's identity, taken from the X-Forwarded-Email / X-Forwarded-User headers the platform's auth proxy injects. Both fields are null when Google SSO is off, on public paths, and in local development.",
+        "tags": [
+          "identity"
+        ]
+      }
+    },
+    "/api/movies": {
+      "get": {
+        "summary": "List the current slate",
+        "operationId": "list_movies_api_movies_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogueOut"
+                }
+              }
+            }
+          }
+        },
+        "description": "Every film now showing, most popular first, with this user's rating folded in as your_rating. Each film also carries enrichment: a synopsis, tagline, themes/keywords, Singapore certification, trailer URL, full cast, TMDB-hosted reviews, and Rotten Tomatoes critic/audience scores when an OMDb key is configured (null otherwise). Reads the local cache, never TMDB directly.\n\nIdentity: under Google SSO this is the signed-in user. Otherwise the app identifies the caller by a `cine_uid` cookie it sets on first request, so ratings follow the browser. Always send credentials with the request.",
+        "tags": [
+          "cine"
+        ]
+      }
+    },
+    "/api/movies/{movie_id}": {
+      "get": {
+        "summary": "Get one film",
+        "operationId": "get_movie_api_movies__movie_id__get",
+        "parameters": [
+          {
+            "name": "movie_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Movie Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovieOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The film is not in the current slate (it may have left cinemas).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "A single film from the current slate, with this user's rating if any.",
+        "tags": [
+          "cine"
+        ]
+      }
+    },
+    "/api/recommendations": {
+      "get": {
+        "summary": "Ranked picks for this user",
+        "operationId": "recommendations_api_recommendations_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "title": "Limit",
+              "minimum": 1,
+              "maximum": 50
+            },
+            "description": "How many picks to return (1-50, default 20)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecommendationsOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "description": "Scores every film the user has not rated against a taste profile built from their ratings (genres, directors weighted x1.5, cast), and returns the top N with a `reasons` list explaining the match. Falls back to popularity when the user has no ratings. Films already rated are excluded.",
+        "tags": [
+          "cine"
+        ]
+      }
+    },
+    "/api/ratings": {
+      "post": {
+        "summary": "Rate a film",
+        "operationId": "rate_api_ratings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RatingIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RatingResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "score is outside 0-10.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No database is configured, so ratings cannot be stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Create or replace this user's rating for a film. Idempotent per (user, film). The taste profile and recommendations update immediately.",
+        "tags": [
+          "cine"
+        ]
+      }
+    },
+    "/api/ratings/{movie_id}": {
+      "delete": {
+        "summary": "Clear a rating",
+        "operationId": "unrate_api_ratings__movie_id__delete",
+        "parameters": [
+          {
+            "name": "movie_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Movie Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RatingResult"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No database is configured, so ratings cannot be stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "Removes this user's rating for a film. Succeeds even if no rating existed.",
+        "tags": [
+          "cine"
+        ]
+      }
+    },
+    "/api/sync": {
+      "post": {
+        "summary": "Refresh the slate from TMDB",
+        "description": "Pulls the current now-showing slate into the local cache, upserting films and flagging any that have left cinemas as no longer showing (they are kept, so ratings on them still inform the taste profile).",
+        "operationId": "sync_api_sync_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncResult"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "TMDB rejected the API key or could not be reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "cine"
+        ]
+      }
+    },
+    "/api/schedule": {
+      "get": {
+        "summary": "Daily refresh schedule state",
+        "description": "When the cached slate was last refreshed successfully, when it is next due, and whether it is currently stale. The background scheduler refreshes once every 24 hours; across multiple replicas the work is claimed cooperatively through the database, so only one pod refreshes.",
+        "operationId": "schedule_state_api_schedule_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleOut"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "cine"
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CatalogueOut": {
+        "properties": {
+          "movies": {
+            "items": {
+              "$ref": "#/components/schemas/MovieOut"
+            },
+            "type": "array",
+            "title": "Movies"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "region": {
+            "type": "string",
+            "title": "Region"
+          },
+          "synced_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Synced At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "movies",
+          "source",
+          "region",
+          "synced_at"
+        ],
+        "title": "CatalogueOut"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "Health": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "title": "Health"
+      },
+      "Me": {
+        "properties": {
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "user": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "user"
+        ],
+        "title": "Me"
+      },
+      "MovieOut": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "overview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overview"
+          },
+          "poster_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Poster Url"
+          },
+          "backdrop_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backdrop Url"
+          },
+          "release_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Release Date"
+          },
+          "runtime": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runtime"
+          },
+          "vote_average": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vote Average"
+          },
+          "popularity": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Popularity"
+          },
+          "genres": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Genres"
+          },
+          "directors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Directors"
+          },
+          "cast": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Cast"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "your_rating": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Your Rating"
+          },
+          "tagline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tagline"
+          },
+          "keywords": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Keywords",
+            "default": []
+          },
+          "certification": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Certification"
+          },
+          "trailer_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trailer Url"
+          },
+          "full_cast": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Full Cast",
+            "default": []
+          },
+          "reviews": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewOut"
+            },
+            "type": "array",
+            "title": "Reviews",
+            "default": []
+          },
+          "rt_critic_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rt Critic Score"
+          },
+          "rt_audience_score": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rt Audience Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "overview",
+          "poster_url",
+          "backdrop_url",
+          "release_date",
+          "runtime",
+          "vote_average",
+          "popularity",
+          "genres",
+          "directors",
+          "cast",
+          "source"
+        ],
+        "title": "MovieOut"
+      },
+      "RatingIn": {
+        "properties": {
+          "movie_id": {
+            "type": "integer",
+            "title": "Movie Id"
+          },
+          "score": {
+            "type": "integer",
+            "title": "Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "movie_id",
+          "score"
+        ],
+        "title": "RatingIn"
+      },
+      "RatingResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "movie_id": {
+            "type": "integer",
+            "title": "Movie Id"
+          },
+          "score": {
+            "type": "integer",
+            "title": "Score"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "movie_id",
+          "score"
+        ],
+        "title": "RatingResult"
+      },
+      "RecommendationOut": {
+        "properties": {
+          "movie": {
+            "$ref": "#/components/schemas/MovieOut"
+          },
+          "score": {
+            "type": "number",
+            "title": "Score"
+          },
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reasons"
+          }
+        },
+        "type": "object",
+        "required": [
+          "movie",
+          "score",
+          "reasons"
+        ],
+        "title": "RecommendationOut"
+      },
+      "RecommendationsOut": {
+        "properties": {
+          "recommendations": {
+            "items": {
+              "$ref": "#/components/schemas/RecommendationOut"
+            },
+            "type": "array",
+            "title": "Recommendations"
+          },
+          "based_on_ratings": {
+            "type": "integer",
+            "title": "Based On Ratings"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "recommendations",
+          "based_on_ratings"
+        ],
+        "title": "RecommendationsOut"
+      },
+      "ReviewOut": {
+        "properties": {
+          "author": {
+            "type": "string",
+            "title": "Author"
+          },
+          "rating": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rating"
+          },
+          "excerpt": {
+            "type": "string",
+            "title": "Excerpt"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "author",
+          "rating",
+          "excerpt",
+          "url"
+        ],
+        "title": "ReviewOut"
+      },
+      "ScheduleOut": {
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "last_success": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Success"
+          },
+          "last_attempt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Attempt"
+          },
+          "next_due": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Due"
+          },
+          "stale": {
+            "type": "boolean",
+            "title": "Stale"
+          }
+        },
+        "type": "object",
+        "required": [
+          "enabled",
+          "last_success",
+          "last_attempt",
+          "next_due",
+          "stale"
+        ],
+        "title": "ScheduleOut"
+      },
+      "SyncResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          },
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "count",
+          "source"
+        ],
+        "title": "SyncResult"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "Error": {
+        "type": "object",
+        "description": "A FastAPI HTTPException detail.",
+        "properties": {
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "detail"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "cine",
+      "description": "Slate, ratings and recommendations"
+    },
+    {
+      "name": "identity",
+      "description": "Signed-in user, under platform SSO"
+    },
+    {
+      "name": "health",
+      "description": "Platform readiness probe"
+    }
+  ]
+}
