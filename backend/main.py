@@ -386,6 +386,68 @@ async def synced_at() -> str | None:
     return row[0] if row else None
 
 
+async def _record_guard_event(reason: str, received: int) -> None:
+    """Persist that the departure scan was skipped, so it is visible after the fact.
+
+    A blocked refresh is a data-quality signal: it means TMDB returned something
+    implausible. Without this it exists only in container logs that roll over.
+    """
+    if not db.available():
+        return
+    try:
+        value = f"{datetime.utcnow().isoformat(timespec='seconds')}|{received}|{reason}"
+        await db.execute(
+            "INSERT INTO app_metadata (meta_key, meta_value) VALUES (%s, %s) "
+            "ON DUPLICATE KEY UPDATE meta_value = %s, updated_at = NOW()",
+            ("refresh_guard_tripped", value, value),
+        )
+    except Exception:
+        log.warning("could not record guard event", exc_info=True)
+
+
+async def _pull_looks_truncated(incoming: int) -> tuple[bool, str]:
+    """Decide whether a pull is too short to trust as the whole slate.
+
+    Compares against how many films we currently believe are showing, so the rule
+    adapts as the catalogue grows or shrinks across the year. Two edge cases are
+    deliberately permissive:
+
+      * No prior slate (first ever run, or after a reset) — nothing to compare to,
+        so accept the pull. A bad first pull is recoverable; refusing to start is not.
+      * A pull of at least MIN_PULL_RATIO — normal turnover, proceed.
+
+    Returns (skip_departures, reason).
+    """
+    if not db.available():
+        return False, "no database"
+
+    try:
+        row = await db.fetch_one("SELECT COUNT(*) FROM movies WHERE now_showing = 1")
+        current = int(row[0]) if row else 0
+    except Exception:
+        # If we cannot read the current count, do not block the refresh on it.
+        log.warning("refresh guard: could not read current slate size", exc_info=True)
+        return False, "unknown"
+
+    if current == 0:
+        return False, "no prior slate to compare"
+
+    threshold = current * MIN_PULL_RATIO
+    if incoming < threshold:
+        return (
+            True,
+            f"pull has {incoming} films but {current} are showing "
+            f"(below the {MIN_PULL_RATIO:.0%} floor); skipping the departure scan",
+        )
+    return False, ""
+
+
+# A TMDB response this much smaller than the current slate is treated as truncated
+# rather than as real departures. Without this, one partial response marks every
+# omitted film as "left cinemas" — the worst data-loss path in the app.
+MIN_PULL_RATIO = 0.5
+
+
 async def refresh_catalogue() -> int:
     """Pull the live slate into the cache tables.
 
@@ -397,6 +459,17 @@ async def refresh_catalogue() -> int:
         return 0
     if not db.available():
         return len(movies)
+
+    # Guard against a truncated TMDB response. Upserting the films we received is
+    # still safe and useful; what must be skipped is the *departure scan*, because
+    # that is what turns "absent from this response" into "left cinemas".
+    skip_departures, reason = await _pull_looks_truncated(len(movies))
+    if skip_departures:
+        log.warning(
+            "refresh: keeping existing slate flags — %s (received %d films)",
+            reason, len(movies),
+        )
+        await _record_guard_event(reason, len(movies))
 
     for movie in movies:
         await db.execute(
@@ -471,13 +544,17 @@ async def refresh_catalogue() -> int:
     # at the moment of transition, because this is the only place the exact moment is
     # knowable. The `now_showing = 1` guard is load-bearing: without it every later
     # refresh would re-stamp films that left long ago and destroy the history.
-    keep = tuple(movie.id for movie in movies)
-    placeholders = ", ".join(["%s"] * len(keep))
-    await db.execute(
-        f"UPDATE movies SET now_showing = 0, departed_at = NOW() "
-        f"WHERE id NOT IN ({placeholders}) AND now_showing = 1",
-        keep,
-    )
+    #
+    # Skipped entirely when the pull looks truncated: an omitted film is not evidence
+    # that it stopped showing.
+    if not skip_departures:
+        keep = tuple(movie.id for movie in movies)
+        placeholders = ", ".join(["%s"] * len(keep))
+        await db.execute(
+            f"UPDATE movies SET now_showing = 0, departed_at = NOW() "
+            f"WHERE id NOT IN ({placeholders}) AND now_showing = 1",
+            keep,
+        )
 
     await db.execute(
         "INSERT INTO app_metadata (meta_key, meta_value) VALUES (%s, %s) "
@@ -631,6 +708,7 @@ class ScheduleOut(BaseModel):
     last_attempt: str | None
     next_due: str | None
     stale: bool
+    last_guard_trip: str | None = None
 
 
 # --------------------------------------------------------------------------- chat
@@ -726,4 +804,5 @@ async def schedule_state():
         last_attempt=last_attempt.isoformat(timespec="seconds") if last_attempt else None,
         next_due=next_due,
         stale=bool(last_success is None or now >= last_success + scheduler.FRESH_FOR),
+        last_guard_trip=await scheduler._read_raw("refresh_guard_tripped"),
     )
