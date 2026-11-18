@@ -8,6 +8,7 @@ const TABS = [
   { key: "picks", label: "For you" },
   { key: "browse", label: "Now showing" },
   { key: "chat", label: "Ask" },
+  { key: "past", label: "Previously shown" },
 ];
 
 export default function App() {
@@ -140,6 +141,8 @@ export default function App() {
           <Spinner label="Fetching this week's slate…" />
         ) : tab === "chat" ? (
           <Chat onSelectMovie={setSelectedId} />
+        ) : tab === "past" ? (
+          <Past onSelect={setSelectedId} />
         ) : tab === "picks" ? (
           <>
             <AskCard onOpen={() => setTab("chat")} />
@@ -172,6 +175,92 @@ export default function App() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+
+function Past({ onSelect }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let live = true;
+    api
+      .getPastShowings()
+      .then((d) => live && setData(d))
+      .catch((e) => live && setError(e.message))
+      .finally(() => live && setLoading(false));
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  if (loading) return <Spinner label="Loading previously shown films…" />;
+  if (error) return <ErrorNote message={error} />;
+
+  const movies = data?.movies ?? [];
+
+  if (movies.length === 0) {
+    return (
+      <div className="rounded-2xl bg-white p-8 text-center ring-1 ring-slate-200">
+        <p className="text-sm text-slate-600">
+          {data?.note ??
+            "No films have left the slate yet since this catalogue started recording."}
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-slate-500">
+        {data.count} film{movies.length === 1 ? "" : "s"} that have left Singapore
+        cinemas, most recently seen first.
+      </p>
+      <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {movies.map((movie) => (
+          <li
+            key={movie.id}
+            className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-200"
+          >
+            <button
+              type="button"
+              onClick={() => onSelect?.(movie.id)}
+              className="w-full text-left"
+            >
+              <div className="relative h-40 w-full overflow-hidden bg-slate-100">
+                <Poster movie={movie} />
+                <span className="absolute left-1.5 top-1.5 rounded-md bg-black/70 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                  Left cinemas
+                </span>
+              </div>
+              <div className="space-y-1.5 p-3">
+                <h2 className="truncate text-sm font-semibold text-slate-900">
+                  {movie.title}
+                </h2>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Certification value={movie.certification} />
+                  {movie.runtime ? (
+                    <span className="text-[11px] text-slate-500">{movie.runtime} min</span>
+                  ) : null}
+                </div>
+                <Scores movie={movie} />
+                {movie.departed_at ? (
+                  <p className="text-[11px] text-slate-400">
+                    Left cinemas {formatWhen(movie.departed_at)}
+                  </p>
+                ) : movie.last_seen ? (
+                  <p className="text-[11px] text-slate-400" title="Departed before this catalogue recorded departure dates">
+                    Last listed {formatWhen(movie.last_seen)}
+                  </p>
+                ) : null}
+              </div>
+            </button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

@@ -62,6 +62,8 @@ class MovieOut(BaseModel):
     reviews: list[ReviewOut] = []
     rt_critic_score: int | None = None
     rt_audience_score: int | None = None
+    last_seen: str | None = None
+    departed_at: str | None = None
 
 
 class CatalogueOut(BaseModel):
@@ -209,13 +211,15 @@ def to_out(movie: catalog.Movie, your_rating: int | None = None) -> MovieOut:
         reviews=[ReviewOut(**review.__dict__) for review in movie.reviews],
         rt_critic_score=movie.rt_critic_score,
         rt_audience_score=movie.rt_audience_score,
+        last_seen=movie.last_seen,
+        departed_at=movie.departed_at,
     )
 
 
 MOVIE_COLUMNS = (
     "id, title, overview, poster_path, backdrop_path, release_date, runtime, "
     "vote_average, popularity, source, tagline, certification, trailer_key, "
-    "imdb_id, rt_critic_score, rt_audience_score"
+    "imdb_id, rt_critic_score, rt_audience_score, cached_at, first_seen, departed_at"
 )
 
 
@@ -232,6 +236,12 @@ def _row_to_movie(row) -> catalog.Movie:
         imdb_id=row[13],
         rt_critic_score=int(row[14]) if row[14] is not None else None,
         rt_audience_score=int(row[15]) if row[15] is not None else None,
+        # For a departed film this is the last sync that still listed it, i.e. a
+        # usable "last seen showing" date. For a current film it is just the last
+        # refresh time, so only surface it for departed ones.
+        last_seen=_as_datetime(row[16]),
+        first_seen=_as_datetime(row[17]),
+        departed_at=_as_datetime(row[18]),
     )
 
 
@@ -298,6 +308,31 @@ async def load_catalogue() -> dict[int, catalog.Movie]:
     return movies
 
 
+async def load_departed() -> list[catalog.Movie]:
+    """Films that have left the slate, most recently seen first.
+
+    They are kept (flagged `now_showing = 0`) rather than deleted, so this is a
+    genuine history of what was showing — bounded by how long the cache has run.
+    """
+    if not db.available():
+        return []
+
+    rows = await db.fetch_all(
+        f"SELECT {MOVIE_COLUMNS} FROM movies WHERE now_showing = 0 "
+        # departed_at is the real transition; cached_at is the fallback for rows
+        # that left before this column existed.
+        "ORDER BY COALESCE(departed_at, cached_at) DESC, title ASC"
+    )
+    if not rows:
+        return []
+
+    movies = {row[0]: _row_to_movie(row) for row in rows}
+    ids = tuple(movies.keys())
+    placeholders = ", ".join(["%s"] * len(ids))
+    await _attach_people(movies, f"movie_id IN ({placeholders})", ids)
+    return [movies[i] for i in ids]
+
+
 async def load_rated_history(ratings: dict[int, int]) -> dict[int, catalog.Movie]:
     """Every film the user rated, including those that have left cinemas.
 
@@ -317,6 +352,14 @@ async def load_rated_history(ratings: dict[int, int]) -> dict[int, catalog.Movie
     movies = {row[0]: _row_to_movie(row) for row in rows}
     await _attach_people(movies, f"movie_id IN ({placeholders})", ids)
     return movies
+
+
+def _as_datetime(value) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, (date, datetime)):
+        return value.isoformat(timespec="seconds")
+    return str(value)
 
 
 def _as_date(value) -> str | None:
@@ -359,15 +402,15 @@ async def refresh_catalogue() -> int:
         await db.execute(
             "INSERT INTO movies (id, title, overview, poster_path, backdrop_path, release_date, "
             "runtime, vote_average, popularity, source, tagline, certification, trailer_key, "
-            "imdb_id, rt_critic_score, rt_audience_score, now_showing, cached_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, NOW()) "
+            "imdb_id, rt_critic_score, rt_audience_score, now_showing, cached_at, first_seen) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, NOW(), NOW()) "
             "ON DUPLICATE KEY UPDATE title = %s, overview = %s, "
             "poster_path = %s, backdrop_path = %s, "
             "release_date = %s, runtime = %s, "
             "vote_average = %s, popularity = %s, "
             "source = %s, tagline = %s, certification = %s, trailer_key = %s, "
             "imdb_id = %s, rt_critic_score = %s, rt_audience_score = %s, "
-            "now_showing = 1, cached_at = NOW()",
+            "now_showing = 1, departed_at = NULL, cached_at = NOW()",
             (
                 movie.id, movie.title, movie.overview, movie.poster_path,
                 movie.backdrop_path, movie.release_date, movie.runtime,
@@ -424,11 +467,16 @@ async def refresh_catalogue() -> int:
                  review.excerpt[:512], review.url),
             )
 
-    # Anything not in this pull has left the cinemas.
+    # Anything not in this pull has left the cinemas. `departed_at` is stamped here,
+    # at the moment of transition, because this is the only place the exact moment is
+    # knowable. The `now_showing = 1` guard is load-bearing: without it every later
+    # refresh would re-stamp films that left long ago and destroy the history.
     keep = tuple(movie.id for movie in movies)
     placeholders = ", ".join(["%s"] * len(keep))
     await db.execute(
-        f"UPDATE movies SET now_showing = 0 WHERE id NOT IN ({placeholders})", keep
+        f"UPDATE movies SET now_showing = 0, departed_at = NOW() "
+        f"WHERE id NOT IN ({placeholders}) AND now_showing = 1",
+        keep,
     )
 
     await db.execute(
@@ -467,6 +515,34 @@ async def list_movies(request: Request, response: Response):
         source=sources.pop() if len(sources) == 1 else "mixed",
         region=catalog.REGION,
         synced_at=await synced_at(),
+    )
+
+
+class PastOut(BaseModel):
+    movies: list[MovieOut]
+    count: int
+    note: str | None = None
+
+
+@app.get("/api/movies/past", response_model=PastOut)
+async def past_showings(request: Request, response: Response):
+    """Films that have left the slate.
+
+    Bounded by how long the cache has been running — a film that left before this
+    database existed was never recorded, so the list grows over time.
+    """
+    departed = await load_departed()
+    ratings = await user_ratings(user_key(request, response))
+    note = None
+    if not departed:
+        note = (
+            "No films have left the slate yet since this catalogue started "
+            "recording — check back after a few daily refreshes."
+        )
+    return PastOut(
+        movies=[to_out(m, ratings.get(m.id)) for m in departed],
+        count=len(departed),
+        note=note,
     )
 
 

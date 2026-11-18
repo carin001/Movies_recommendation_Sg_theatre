@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Cine \u2014 Singapore cinema picks",
-    "version": "1.2.0"
+    "version": "1.3.0"
   },
   "paths": {
     "/health": {
@@ -52,6 +52,25 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CatalogueOut"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/movies/past": {
+      "get": {
+        "summary": "Previously shown films",
+        "description": "Films that have left the slate, most recently departed first. `departed_at` is the exact sync at which the film transitioned out; it is null for films that left before departure tracking began, which also expose `last_seen`.",
+        "operationId": "past_showings_api_movies_past_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PastOut"
                 }
               }
             }
@@ -236,8 +255,8 @@
     },
     "/api/chat": {
       "post": {
-        "summary": "Ask about a film",
-        "description": "Answer a free-text question (film name, year, month, type, or SG classification such as PG13/NC16/M18) from the cached slate. Supports 'best' / 'top rated' to sort by TMDB score. Replies include SG classification, runtime and TMDB rating per film. Deterministic and in-process: no model call, no cost.",
+        "summary": "Chat",
+        "description": "Answer a free-text question about the slate.\n\nPure function over the cache \u2014 no model call, no external request, no cost, and\ntherefore no rate limit and no 503. See PRD-chat.md \u00a77.",
         "operationId": "chat_api_chat_post",
         "requestBody": {
           "content": {
@@ -721,6 +740,28 @@
               }
             ],
             "title": "Rt Audience Score"
+          },
+          "last_seen": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Seen"
+          },
+          "departed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Departed At"
           }
         },
         "type": "object",
@@ -740,6 +781,38 @@
           "source"
         ],
         "title": "MovieOut"
+      },
+      "PastOut": {
+        "properties": {
+          "movies": {
+            "items": {
+              "$ref": "#/components/schemas/MovieOut"
+            },
+            "type": "array",
+            "title": "Movies"
+          },
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "movies",
+          "count"
+        ],
+        "title": "PastOut"
       },
       "RatingIn": {
         "properties": {

@@ -32,3 +32,4 @@ export const syncCatalogue = () => request("/sync", { method: "POST" });
 export const sendChat = (message) =>
   request("/chat", { method: "POST", body: JSON.stringify({ message }) });
 export const getChatSuggestions = () => request("/chat/suggestions");
+export const getPastShowings = () => request("/movies/past");

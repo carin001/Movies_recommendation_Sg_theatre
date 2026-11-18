@@ -61,6 +61,11 @@ class Movie:
     rt_critic_score: int | None = None
     rt_audience_score: int | None = None
     imdb_id: str | None = None
+    # Only meaningful for a film that has left the slate: the last sync that still
+    # listed it. None means "showing now".
+    last_seen: str | None = None
+    first_seen: str | None = None      # when it arrived in our cache
+    departed_at: str | None = None     # exact moment it left; None while showing
 
 
 DEMO_MOVIES: list[dict] = [
