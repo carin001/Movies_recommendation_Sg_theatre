@@ -186,7 +186,8 @@ def _find_min_rating(low: str) -> float | None:
     """
     patterns = [
         r"(?:above|over|better than|at least|minimum|min|>=?)\s*(\d(?:\.\d)?)\b",
-        r"\b(\d(?:\.\d)?)\s*(?:/\s*10|out of 10|\+)\b",
+        r"\b(\d(?:\.\d)?)\s*(?:/\s*10|out of 10)\b",
+        r"\b(\d(?:\.\d)?)\+",
     ]
     for pattern in patterns:
         match = re.search(pattern, low)
@@ -262,7 +263,8 @@ def parse(message: str) -> Query:
 
     # The threshold phrase ("above 7", "8/10") is a modifier too.
     residue = re.sub(r"(?:above|over|better than|at least|minimum|min|>=?)\s*\d(?:\.\d)?\b", " ", residue)
-    residue = re.sub(r"\b\d(?:\.\d)?\s*(?:/\s*10|out of 10|\+)\b", " ", residue)
+    residue = re.sub(r"\b\d(?:\.\d)?\s*(?:/\s*10|out of 10)\b", " ", residue)
+    residue = re.sub(r"\b\d(?:\.\d)?\+", " ", residue)
     residue = re.sub(r"\babove\b", " ", residue)
 
     words = [w for w in normalise(residue).split() if w not in STOPWORDS]
@@ -451,14 +453,68 @@ def _rank_for_alternatives(movies: list[Movie], query: Query) -> list[Movie]:
     return sorted(movies, key=key, reverse=True)
 
 
-def _default_suggestions(movies: list[Movie]) -> list[str]:
-    chips = ["Films from October", "Horror", "What's new?"]
+MONTH_NAMES = {v: k.title() for k, v in MONTHS.items() if len(k) > 3}
+
+
+def _default_suggestions(movies: list[Movie], limit: int | None = None) -> list[str]:
+    """Example prompts, generated from what the current slate can actually answer.
+
+    Hard-coded chips rot as the catalogue turns over (a "Films from October" chip
+    asked in December returns nothing). Every chip here is derived from the live
+    cache, and only offered when the query it produces would return results.
+
+    Ordering is deliberate: a mixed set that teaches the *kinds* of question the box
+    accepts (title, type, month, classification, rating) rather than five variations
+    of one.
+    """
+    if not movies:
+        return ["What's new?"]
+
+    chips: list[str] = []
+
+    # 1. A concrete film — teaches that titles work, and always resolves.
+    newest = _newest(movies, 1)
+    if newest:
+        chips.append(newest[0].title)
+
+    # 2. The two most plentiful genres — teaches that types work.
+    counts: dict[str, int] = {}
+    for movie in movies:
+        for genre in movie.genres:
+            counts[genre] = counts.get(genre, 0) + 1
+    top_genres = [g for g, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if n >= 2]
+    chips.extend(top_genres[:2])
+
+    # 3. The most recent month present — teaches that months work.
     months_present = sorted({_month_of(m.release_date) for m in movies if m.release_date} - {None})
     if months_present:
-        name = next((n for n, v in MONTHS.items() if v == months_present[-1] and len(n) > 3), None)
-        if name:
-            chips[0] = f"Films from {name.title()}"
-    return chips
+        month_name = MONTH_NAMES.get(months_present[-1])
+        if month_name:
+            chips.append(f"Films from {month_name}")
+
+    # 4. The most common classification — teaches that ratings-by-age work.
+    cert_counts: dict[str, int] = {}
+    for movie in movies:
+        if movie.certification:
+            cert_counts[movie.certification] = cert_counts.get(movie.certification, 0) + 1
+    if cert_counts:
+        top_cert = max(cert_counts.items(), key=lambda kv: kv[1])[0]
+        chips.append(top_cert)
+
+    # 5. A rating query, but only if something actually clears the bar.
+    if any((m.vote_average or 0) >= 7 for m in movies):
+        chips.append("Best rated")
+    if any((m.vote_average or 0) >= 8 for m in movies):
+        chips.append("Rated 8+")
+
+    # 6. A combination, which is where the chat is most useful.
+    if top_genres and cert_counts:
+        chips.append(f"Best {top_genres[0]}")
+
+    # De-duplicate, preserving order, and cap.
+    seen: set[str] = set()
+    unique = [c for c in chips if not (c in seen or seen.add(c))]
+    return unique[:limit] if limit else unique
 
 
 def answer(message: str, movies: list[Movie], app_url: str = "") -> Answer:

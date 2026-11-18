@@ -129,18 +129,23 @@ export default function Chat({ onSelectMovie }) {
       </div>
 
       {suggestions.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {suggestions.map((chip) => (
-            <button
-              key={chip}
-              type="button"
-              onClick={() => ask(chip)}
-              disabled={busy}
-              className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
-            >
-              {chip}
-            </button>
-          ))}
+        <div>
+          <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-400">
+            {messages.length === 0 ? "Try asking" : "Try"}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {suggestions.map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                onClick={() => ask(chip)}
+                disabled={busy}
+                className="rounded-full bg-slate-100 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200 disabled:opacity-50"
+              >
+                {chip}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
