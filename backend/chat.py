@@ -67,8 +67,15 @@ CERT_ORDER = ["G", "PG", "PG13", "NC16", "M18", "R21", "EX"]
 
 # Rating-intent words: "best", "top rated", "highest rated", "highest tmdb rating".
 RATING_SORT_WORDS = (
-    "best", "top rated", "top-rated", "highest rated", "highest-rated",
-    "highest rating", "top", "well rated", "well-rated", "good",
+    # Superlatives that mean "rank by score".
+    "best", "top", "top rated", "top-rated", "well rated", "well-rated",
+    "highest rated", "highest-rated", "highest rating", "best rated", "best-rated",
+    "greatest", "good",
+    # Direct references to ratings themselves — these were previously parsed as
+    # film titles, turning "rating" into a miss (reported bug).
+    "rating", "ratings", "rated", "rate", "score", "scores", "scored",
+    "highly rated", "highest score", "tmdb rating", "tmdb score",
+    "review", "reviews", "reviewed", "well reviewed",
 )
 
 # Words that signal "tell me about the app / what can I ask", not a film query.
@@ -91,6 +98,11 @@ STOPWORDS = {
     "whats", "what's", "is", "are", "there", "this", "that", "week", "showing",
     "recommend", "suggest", "find", "looking", "want", "see", "can", "i", "you",
     "and", "or", "with", "on", "at", "to", "by",
+    # Rating modifiers must not survive into a title fragment, or "tmdb rating"
+    # would leave "tmdb" behind and be resolved as a film named "tmdb".
+    "tmdb", "rt", "imdb", "omdb", "rating", "ratings", "rated", "rate",
+    "score", "scores", "scored", "highly", "highest", "best", "top", "well",
+    "greatest", "good", "review", "reviews", "reviewed",
 }
 
 TITLE_MATCH_CUTOFF = 0.72
@@ -111,6 +123,7 @@ class Query:
     genre: str | None = None
     cert: str | None = None       # PG / PG13 / NC16 / M18 …
     sort: str | None = None       # "rating" when the user asks for the best
+    min_rating: float | None = None  # "rating above 7" -> 7.0
     about: bool = False
     unsupported: str | None = None  # the attribute the user asked for (imax, tamil…)
 
@@ -165,6 +178,29 @@ def _find_sort(low: str) -> str | None:
     return None
 
 
+def _find_min_rating(low: str) -> float | None:
+    """Pick up a numeric rating threshold the user states.
+
+    Handles 'above 7', 'over 7.5', 'at least 8', '8/10', and the TMDB
+    '7 out of 10' phrasing. Returns None when no plausible threshold is present.
+    """
+    patterns = [
+        r"(?:above|over|better than|at least|minimum|min|>=?)\s*(\d(?:\.\d)?)\b",
+        r"\b(\d(?:\.\d)?)\s*(?:/\s*10|out of 10|\+)\b",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, low)
+        if match:
+            try:
+                value = float(match.group(1))
+            except ValueError:
+                continue
+            # Only trust values that make sense on a 0-10 scale.
+            if 0 < value <= 10:
+                return value
+    return None
+
+
 def _find_year(low: str) -> int | None:
     for match in re.finditer(r"\b(19\d{2}|20\d{2})\b", low):
         year = int(match.group(1))
@@ -198,6 +234,9 @@ def parse(message: str) -> Query:
     query.month = _find_month(low)
     query.cert = _find_cert(low)
     query.sort = _find_sort(low)
+    query.min_rating = _find_min_rating(low)
+    if query.min_rating is not None and query.sort is None:
+        query.sort = "rating"
     query.unsupported = _find_unsupported(low)
 
     # Strip everything already consumed, then anything left is a possible title.
@@ -221,13 +260,18 @@ def parse(message: str) -> Query:
     for word in RATING_SORT_WORDS:
         residue = re.sub(rf"\b{re.escape(word)}\b", " ", residue)
 
+    # The threshold phrase ("above 7", "8/10") is a modifier too.
+    residue = re.sub(r"(?:above|over|better than|at least|minimum|min|>=?)\s*\d(?:\.\d)?\b", " ", residue)
+    residue = re.sub(r"\b\d(?:\.\d)?\s*(?:/\s*10|out of 10|\+)\b", " ", residue)
+    residue = re.sub(r"\babove\b", " ", residue)
+
     words = [w for w in normalise(residue).split() if w not in STOPWORDS]
 
     # "about" words must be recognised BEFORE residue is treated as a title, or
     # "version"/"types" would be resolved as film names. Precedence is fixed by
     # PRD-chat.md §5.1: a concrete signal (genre/year/month) beats an about-word,
     # but an about-word beats a leftover-fragment "title".
-    has_concrete = any([query.year, query.month, query.genre, query.cert])
+    has_concrete = any([query.year, query.month, query.genre, query.cert, query.min_rating])
     if not has_concrete and _is_about_phrase(low):
         query.about = True
         return query
@@ -508,8 +552,14 @@ def answer(message: str, movies: list[Movie], app_url: str = "") -> Answer:
     if query.year:
         results = _by_year(results, query.year)
         described.append(str(query.year))
+    if query.min_rating is not None:
+        results = [m for m in results if (m.vote_average or 0) >= query.min_rating]
+        # A threshold counts as a filter in its own right — without this, "rating
+        # above 7" with no genre/year would fall through to the unparseable branch.
+        # Threshold-only query: leave `described` empty and let the header say it.
+        pass
 
-    if not described and query.sort == "rating":
+    if not described and query.sort == "rating" and query.min_rating is None:
         shown = _sort_by_rating(list(movies))[:MAX_RESULTS]
         listing = "\n".join("• " + _describe_result(m) for m in shown)
         return Answer(
@@ -517,6 +567,33 @@ def answer(message: str, movies: list[Movie], app_url: str = "") -> Answer:
             movies=shown,
             query=query,
             matched=True,
+            suggestions=_default_suggestions(movies),
+        )
+
+    if not described and query.min_rating is not None:
+        if results:
+            shown = _sort_by_rating(results)[:MAX_RESULTS]
+            listing = "\n".join("• " + _describe_result(m) for m in shown)
+            return Answer(
+                reply=(
+                    f"Rated {query.min_rating:g}+ in this week's slate, best first:"
+                    f"\n{listing}"
+                ),
+                movies=shown,
+                query=query,
+                matched=True,
+                suggestions=_default_suggestions(movies),
+            )
+        best = _sort_by_rating(list(movies))[:3]
+        listing = "\n".join("• " + _describe_result(m) for m in best)
+        return Answer(
+            reply=(
+                f"Nothing here is rated {query.min_rating:g}+. "
+                f"The highest rated are:\n{listing}"
+            ),
+            movies=best,
+            query=query,
+            matched=False,
             suggestions=_default_suggestions(movies),
         )
 
@@ -546,7 +623,11 @@ def answer(message: str, movies: list[Movie], app_url: str = "") -> Answer:
             + (f" — showing the top {len(shown)}." if count > len(shown) else ".")
         )
         if query.sort == "rating":
-            header = f"Best rated for {label} (by TMDB score):"
+            where = f" {label}" if described else ""
+            if query.min_rating is not None:
+                header = f"Rated {query.min_rating:g}+{where}, best first:"
+            else:
+                header = f"Best rated{where} (by TMDB score):"
         # Listing the key facts in the reply means the answer is useful even
         # before the cards are read — and readable if the cards fail to render.
         listing = "\n".join("• " + _describe_result(m) for m in shown)
@@ -570,6 +651,13 @@ def answer(message: str, movies: list[Movie], app_url: str = "") -> Answer:
         reply = (
             f"There are no {query.year} films in this slate — everything showing is from "
             f"{span}."
+        )
+    elif query.min_rating is not None:
+        best = _sort_by_rating(list(movies))[:3]
+        listing = "\n".join("• " + _describe_result(m) for m in best)
+        reply = (
+            f"Nothing matches {label} in this week's slate. "
+            f"The highest rated here are:\n{listing}"
         )
     else:
         reply = (
