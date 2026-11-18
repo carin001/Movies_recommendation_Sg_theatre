@@ -1,17 +1,13 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Cine API",
-    "version": "1.0.0",
-    "description": "What to watch in Singapore cinemas this week. Serves the current now-showing slate (TMDB, region SG), per-user ratings, and content-based recommendations with a human-readable explanation for each pick.",
-    "contact": {
-      "name": "Cine"
-    }
+    "title": "Cine \u2014 Singapore cinema picks",
+    "version": "1.2.0"
   },
   "paths": {
     "/health": {
       "get": {
-        "summary": "Readiness probe",
+        "summary": "Health",
         "operationId": "health_health_get",
         "responses": {
           "200": {
@@ -24,16 +20,12 @@
               }
             }
           }
-        },
-        "description": "Returns 200 when the process is up. Used by the platform's readiness probe.",
-        "tags": [
-          "health"
-        ]
+        }
       }
     },
     "/api/me": {
       "get": {
-        "summary": "Who am I",
+        "summary": "Me",
         "operationId": "me_api_me_get",
         "responses": {
           "200": {
@@ -46,16 +38,12 @@
               }
             }
           }
-        },
-        "description": "The signed-in user's identity, taken from the X-Forwarded-Email / X-Forwarded-User headers the platform's auth proxy injects. Both fields are null when Google SSO is off, on public paths, and in local development.",
-        "tags": [
-          "identity"
-        ]
+        }
       }
     },
     "/api/movies": {
       "get": {
-        "summary": "List the current slate",
+        "summary": "List Movies",
         "operationId": "list_movies_api_movies_get",
         "responses": {
           "200": {
@@ -68,16 +56,12 @@
               }
             }
           }
-        },
-        "description": "Every film now showing, most popular first, with this user's rating folded in as your_rating. Each film also carries enrichment: a synopsis, tagline, themes/keywords, Singapore certification, trailer URL, full cast, TMDB-hosted reviews, and Rotten Tomatoes critic/audience scores when an OMDb key is configured (null otherwise). Reads the local cache, never TMDB directly.\n\nIdentity: under Google SSO this is the signed-in user. Otherwise the app identifies the caller by a `cine_uid` cookie it sets on first request, so ratings follow the browser. Always send credentials with the request.",
-        "tags": [
-          "cine"
-        ]
+        }
       }
     },
     "/api/movies/{movie_id}": {
       "get": {
-        "summary": "Get one film",
+        "summary": "Get Movie",
         "operationId": "get_movie_api_movies__movie_id__get",
         "parameters": [
           {
@@ -110,27 +94,13 @@
                 }
               }
             }
-          },
-          "404": {
-            "description": "The film is not in the current slate (it may have left cinemas).",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
           }
-        },
-        "description": "A single film from the current slate, with this user's rating if any.",
-        "tags": [
-          "cine"
-        ]
+        }
       }
     },
     "/api/recommendations": {
       "get": {
-        "summary": "Ranked picks for this user",
+        "summary": "Recommendations",
         "operationId": "recommendations_api_recommendations_get",
         "parameters": [
           {
@@ -140,11 +110,8 @@
             "schema": {
               "type": "integer",
               "default": 20,
-              "title": "Limit",
-              "minimum": 1,
-              "maximum": 50
-            },
-            "description": "How many picks to return (1-50, default 20)."
+              "title": "Limit"
+            }
           }
         ],
         "responses": {
@@ -168,16 +135,12 @@
               }
             }
           }
-        },
-        "description": "Scores every film the user has not rated against a taste profile built from their ratings (genres, directors weighted x1.5, cast), and returns the top N with a `reasons` list explaining the match. Falls back to popularity when the user has no ratings. Films already rated are excluded.",
-        "tags": [
-          "cine"
-        ]
+        }
       }
     },
     "/api/ratings": {
       "post": {
-        "summary": "Rate a film",
+        "summary": "Rate",
         "operationId": "rate_api_ratings_post",
         "requestBody": {
           "content": {
@@ -201,35 +164,21 @@
             }
           },
           "422": {
-            "description": "score is outside 0-10.",
+            "description": "Validation Error",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "No database is configured, so ratings cannot be stored.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
           }
-        },
-        "description": "Create or replace this user's rating for a film. Idempotent per (user, film). The taste profile and recommendations update immediately.",
-        "tags": [
-          "cine"
-        ]
+        }
       }
     },
     "/api/ratings/{movie_id}": {
       "delete": {
-        "summary": "Clear a rating",
+        "summary": "Unrate",
         "operationId": "unrate_api_ratings__movie_id__delete",
         "parameters": [
           {
@@ -262,28 +211,14 @@
                 }
               }
             }
-          },
-          "503": {
-            "description": "No database is configured, so ratings cannot be stored.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
           }
-        },
-        "description": "Removes this user's rating for a film. Succeeds even if no rating existed.",
-        "tags": [
-          "cine"
-        ]
+        }
       }
     },
     "/api/sync": {
       "post": {
-        "summary": "Refresh the slate from TMDB",
-        "description": "Pulls the current now-showing slate into the local cache, upserting films and flagging any that have left cinemas as no longer showing (they are kept, so ratings on them still inform the taste profile).",
+        "summary": "Sync",
+        "description": "Manual refresh. Runs regardless of the daily schedule's due check.",
         "operationId": "sync_api_sync_post",
         "responses": {
           "200": {
@@ -295,27 +230,76 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/chat": {
+      "post": {
+        "summary": "Ask about a film",
+        "description": "Answer a free-text question (film name, year, month, type, or SG classification such as PG13/NC16/M18) from the cached slate. Supports 'best' / 'top rated' to sort by TMDB score. Replies include SG classification, runtime and TMDB rating per film. Deterministic and in-process: no model call, no cost.",
+        "operationId": "chat_api_chat_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatIn"
+              }
+            }
           },
-          "502": {
-            "description": "TMDB rejected the API key or could not be reached.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/ChatOut"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
           }
-        },
-        "tags": [
-          "cine"
-        ]
+        }
+      }
+    },
+    "/api/chat/suggestions": {
+      "get": {
+        "summary": "Chat Suggestions",
+        "description": "Starter chips for the chat view's first load.",
+        "operationId": "chat_suggestions_api_chat_suggestions_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "title": "Response Chat Suggestions Api Chat Suggestions Get"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/schedule": {
       "get": {
-        "summary": "Daily refresh schedule state",
-        "description": "When the cached slate was last refreshed successfully, when it is next due, and whether it is currently stale. The background scheduler refreshes once every 24 hours; across multiple replicas the work is claimed cooperatively through the database, so only one pod refreshes.",
+        "summary": "Schedule State",
+        "description": "When the catalogue last refreshed and when it is next due.\n\nUseful for spotting a schedule that has stopped working \u2014 `stale` is true when the\nslate is older than the refresh interval, which should only happen if refreshes are\nfailing.",
         "operationId": "schedule_state_api_schedule_get",
         "responses": {
           "200": {
@@ -328,10 +312,7 @@
               }
             }
           }
-        },
-        "tags": [
-          "cine"
-        ]
+        }
       }
     }
   },
@@ -374,6 +355,112 @@
           "synced_at"
         ],
         "title": "CatalogueOut"
+      },
+      "ChatIn": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "title": "ChatIn"
+      },
+      "ChatIntentOut": {
+        "properties": {
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "year": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Year"
+          },
+          "month": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Month"
+          },
+          "genre": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Genre"
+          },
+          "about": {
+            "type": "boolean",
+            "title": "About",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "ChatIntentOut"
+      },
+      "ChatOut": {
+        "properties": {
+          "reply": {
+            "type": "string",
+            "title": "Reply"
+          },
+          "intent": {
+            "$ref": "#/components/schemas/ChatIntentOut"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/MovieOut"
+            },
+            "type": "array",
+            "title": "Results"
+          },
+          "suggestions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Suggestions"
+          },
+          "matched": {
+            "type": "boolean",
+            "title": "Matched"
+          }
+        },
+        "type": "object",
+        "required": [
+          "reply",
+          "intent",
+          "results",
+          "suggestions",
+          "matched"
+        ],
+        "title": "ChatOut"
       },
       "HTTPValidationError": {
         "properties": {
@@ -921,33 +1008,7 @@
           "type"
         ],
         "title": "ValidationError"
-      },
-      "Error": {
-        "type": "object",
-        "description": "A FastAPI HTTPException detail.",
-        "properties": {
-          "detail": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "detail"
-        ]
       }
     }
-  },
-  "tags": [
-    {
-      "name": "cine",
-      "description": "Slate, ratings and recommendations"
-    },
-    {
-      "name": "identity",
-      "description": "Signed-in user, under platform SSO"
-    },
-    {
-      "name": "health",
-      "description": "Platform readiness probe"
-    }
-  ]
+  }
 }

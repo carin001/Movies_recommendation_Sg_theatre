@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import * as api from "./api";
 import { Certification, Chips, ErrorNote, Meta, Poster, Scores, Spinner, Stars } from "./components";
+import Chat from "./Chat";
 import Detail from "./Detail";
 
 const TABS = [
   { key: "picks", label: "For you" },
   { key: "browse", label: "Now showing" },
+  { key: "chat", label: "Ask" },
 ];
 
 export default function App() {
@@ -136,14 +138,19 @@ export default function App() {
 
         {loading && !catalogue ? (
           <Spinner label="Fetching this week's slate…" />
+        ) : tab === "chat" ? (
+          <Chat onSelectMovie={setSelectedId} />
         ) : tab === "picks" ? (
-          <ForYou
-            recommendations={recommendations}
-            busyMovie={busyMovie}
-            onRate={handleRate}
-            onReset={handleReset}
-            onSelect={setSelectedId}
-          />
+          <>
+            <AskCard onOpen={() => setTab("chat")} />
+            <ForYou
+              recommendations={recommendations}
+              busyMovie={busyMovie}
+              onRate={handleRate}
+              onReset={handleReset}
+              onSelect={setSelectedId}
+            />
+          </>
         ) : (
           <Browse
             movies={catalogue?.movies ?? []}
@@ -168,6 +175,34 @@ export default function App() {
     </div>
   );
 }
+
+function AskCard({ onOpen }) {
+  // The single app-wide entry point for chat (PRD-chat.md §13.4).
+  // Whole card is tappable; example chips send their query directly.
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      className="mb-4 w-full rounded-2xl bg-white p-4 text-left ring-1 ring-slate-200 transition-colors hover:bg-slate-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+    >
+      <p className="text-sm font-semibold text-slate-900">Know what you're after? Ask.</p>
+      <p className="mt-0.5 text-xs text-slate-500">
+        Search by film name, year, month or type.
+      </p>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {["Horror", "Films from October", "What's new?"].map((example) => (
+          <span
+            key={example}
+            className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600"
+          >
+            {example}
+          </span>
+        ))}
+      </div>
+    </button>
+  );
+}
+
 
 function ForYou({ recommendations, busyMovie, onRate, onReset, onSelect }) {
   if (!recommendations) return null;

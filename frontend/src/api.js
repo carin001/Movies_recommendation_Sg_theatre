@@ -28,3 +28,7 @@ export const rate = (movieId, score) =>
   request("/ratings", { method: "POST", body: JSON.stringify({ movie_id: movieId, score }) });
 export const unrate = (movieId) => request(`/ratings/${movieId}`, { method: "DELETE" });
 export const syncCatalogue = () => request("/sync", { method: "POST" });
+
+export const sendChat = (message) =>
+  request("/chat", { method: "POST", body: JSON.stringify({ message }) });
+export const getChatSuggestions = () => request("/chat/suggestions");

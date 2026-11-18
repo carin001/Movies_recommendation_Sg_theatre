@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import secrets
 from contextlib import asynccontextmanager
 from datetime import date, datetime
@@ -15,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import BaseModel
 
 import catalog
+import chat as chat_engine
 import db
 import recommend as rec
 import scheduler
@@ -553,6 +555,76 @@ class ScheduleOut(BaseModel):
     last_attempt: str | None
     next_due: str | None
     stale: bool
+
+
+# --------------------------------------------------------------------------- chat
+
+
+class ChatIn(BaseModel):
+    message: str
+
+
+class ChatIntentOut(BaseModel):
+    title: str | None = None
+    year: int | None = None
+    month: int | None = None
+    genre: str | None = None
+    about: bool = False
+
+
+class ChatOut(BaseModel):
+    reply: str
+    intent: ChatIntentOut
+    results: list[MovieOut]
+    suggestions: list[str]
+    matched: bool
+
+
+@app.post("/api/chat", response_model=ChatOut)
+async def chat(payload: ChatIn, request: Request):
+    """Answer a free-text question about the slate.
+
+    Pure function over the cache — no model call, no external request, no cost, and
+    therefore no rate limit and no 503. See PRD-chat.md §7.
+    """
+    if not payload.message or not payload.message.strip():
+        raise HTTPException(status_code=422, detail="message must not be empty")
+
+    movies = await load_catalogue()
+    if not movies:
+        return ChatOut(
+            reply="The slate is empty right now — try refreshing it.",
+            intent=ChatIntentOut(),
+            results=[],
+            suggestions=[],
+            matched=False,
+        )
+
+    ratings = await user_ratings(user_key(request, None))
+    answer = chat_engine.answer(
+        payload.message, list(movies.values()), app_url=os.getenv("APP_URL", "")
+    )
+    query = answer.query
+    return ChatOut(
+        reply=answer.reply,
+        intent=ChatIntentOut(
+            title=query.title if query else None,
+            year=query.year if query else None,
+            month=query.month if query else None,
+            genre=query.genre if query else None,
+            about=query.about if query else False,
+        ),
+        results=[to_out(m, ratings.get(m.id)) for m in answer.movies],
+        suggestions=answer.suggestions,
+        matched=answer.matched,
+    )
+
+
+@app.get("/api/chat/suggestions", response_model=list[str])
+async def chat_suggestions():
+    """Starter chips for the chat view's first load."""
+    movies = await load_catalogue()
+    return chat_engine._default_suggestions(list(movies.values()))
 
 
 @app.get("/api/schedule", response_model=ScheduleOut)
